@@ -576,7 +576,7 @@ class JournalTest(unittest.TestCase):
         self.folder = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(self.folder.cleanup)
         self.path = Path(self.folder.name) / "journal.sqlite3"
-        self.config = {**CONFIG, "cycle_start": "2026-11-18", "theme_every": 0, "article_domains": [], "visual_selection": False}
+        self.config = {**CONFIG, "cycle_start": "2026-11-18", "publish_time": "11:00", "theme_every": 0, "article_domains": [], "visual_selection": False}
         self.quiet = redirect_stdout(io.StringIO())
         self.quiet.__enter__()
         self.addCleanup(self.quiet.__exit__, None, None, None)
@@ -607,7 +607,7 @@ class JournalTest(unittest.TestCase):
     def save_ready(self, state, slot, messages=2):
         posts = [(("sendMessage", {"chat_id": "", "text": f"Карточка {i}"}, []), None) for i in range(messages)]
         packed = journal.gzip.compress(journal.encode(posts).encode())
-        items = journal.encode([{"url": row["url"], "item": row} for row in fresh()])
+        items = journal.encode([{"url": row["url"], "item": row} for row in fresh(dt.datetime.combine(slot, dt.time(10), journal.MOSCOW))])
         with state.conn:
             state.conn.execute("INSERT INTO ready_issues VALUES (?,?,?,?)",
                                (slot.isoformat(), (NOW - dt.timedelta(days=1)).isoformat(), items, packed))
@@ -642,7 +642,7 @@ class JournalTest(unittest.TestCase):
         with self.store() as conn:
             self.save_ready(journal.Journal(conn), NOW.date())
         before = NOW.replace(hour=10, minute=59)
-        late = NOW.replace(hour=14, minute=3)
+        late = NOW.replace(hour=21, minute=3)
 
         def send(method, data, token, files):
             with self.store() as conn:
@@ -709,17 +709,45 @@ class JournalTest(unittest.TestCase):
             persisted.assert_called_once()
             send.assert_not_called()
 
-    def test_empty_or_expired_slot_is_not_backfilled(self):
+    def test_missing_issue_alerts_and_recovers_next_day_without_shifting_cycle(self):
         scheduled = NOW.replace(hour=11)
-        with (self.store() as conn, patch.dict(os.environ, CREDS, clear=True),
+        with (self.store() as conn, patch.dict(os.environ, {**CREDS, "ART_RADAR_TEST_CHAT_ID": "42"}, clear=True),
               patch.object(journal, "now_moscow", return_value=scheduled) as clock,
-              patch.object(journal, "send_request") as transport):
+              patch.object(journal, "confirmed_test_chat", return_value=("personal-bot", "42")),
+              patch.object(journal, "send_request", side_effect=(10, 11, 12, 13)) as send,
+              patch.object(visual_issue.time, "sleep")):
             state = journal.Journal(conn)
             journal.publish_queue(state, self.config, Mock())
+            send.assert_not_called()
+            clock.return_value = scheduled + dt.timedelta(minutes=15)
+            journal.publish_queue(state, self.config, Mock())
+            journal.publish_queue(state, self.config, Mock())
+            self.assertEqual(send.call_args.args[1]["chat_id"], "42")
+            send.assert_called_once()
             self.save_ready(state, NOW.date())
-            for when in (NOW, scheduled + dt.timedelta(days=1)):
-                clock.return_value = when
-                journal.publish_queue(state, self.config, Mock())
+            clock.return_value = scheduled + dt.timedelta(days=1)
+            journal.publish_queue(state, self.config, Mock())
+            journal.publish_queue(state, self.config, Mock())
+            self.assertEqual(send.call_count, 4)
+            self.assertEqual(state.clock()[0], clock.return_value.isoformat())
+            self.assertEqual(journal.queue_status(state, self.config, clock.return_value)["next_slot"],
+                             "2026-11-21T11:00:00+03:00")
+
+    def test_stale_ready_issue_is_held_and_expired_slot_is_not_sent_with_next_issue(self):
+        with (self.store() as conn, patch.dict(os.environ, CREDS, clear=True),
+              patch.object(journal, "now_moscow", return_value=NOW + dt.timedelta(days=1)) as clock,
+              patch.object(journal, "send_request") as transport):
+            state = journal.Journal(conn)
+            self.save_ready(state, NOW.date())
+            batch = json.loads(conn.execute("SELECT items FROM ready_issues").fetchone()[0])
+            batch[1]["item"]["event_end"] = NOW.date().isoformat()
+            with conn:
+                conn.execute("UPDATE ready_issues SET items=?", (journal.encode(batch),))
+            journal.publish_queue(state, self.config, Mock())
+            self.assertFalse(conn.execute("SELECT 1 FROM ready_issues").fetchone())
+            self.save_ready(state, NOW.date())
+            clock.return_value = NOW + dt.timedelta(days=3)
+            journal.publish_queue(state, self.config, Mock())
             self.assertEqual(state.clock(), (None, 0, None))
             transport.assert_not_called()
 
@@ -843,25 +871,26 @@ class JournalTest(unittest.TestCase):
 
     def test_partial_retry_sends_only_remaining_cards_and_expiry_does_not_backfill(self):
         at = NOW.replace(hour=14)
-        rejection = journal.TelegramRejected("429", 429)
+        rejection = journal.TelegramRejected("429", 429, 60)
         with (patch.dict(os.environ, CREDS, clear=True), patch.object(journal, "now_moscow", return_value=at) as clock,
               patch.object(visual_issue.time, "sleep"),
               patch.object(journal, "send_request", side_effect=[11, rejection, 12, 21, rejection]) as transport):
             with self.store() as conn:
                 state = journal.Journal(conn)
                 self.save_ready(state, at.date())
-                with self.assertRaises(journal.TelegramRejected):
-                    journal.publish_queue(state, self.config, Mock())
+                journal.publish_queue(state, self.config, Mock())
             with self.store() as conn:
                 state = journal.Journal(conn)
                 journal.publish_queue(state, self.config, Mock())
-                self.assertEqual(state.clock(), (at.isoformat(), 1, None))
+                self.assertEqual(transport.call_count, 2)
+                clock.return_value = at + dt.timedelta(minutes=1)
+                journal.publish_queue(state, self.config, Mock())
+                self.assertEqual(state.clock(), (clock.return_value.isoformat(), 1, None))
                 next_slot = at + dt.timedelta(days=3)
                 self.save_ready(state, next_slot.date())
                 clock.return_value = next_slot
-                with self.assertRaises(journal.TelegramRejected):
-                    journal.publish_queue(state, self.config, Mock())
-                clock.return_value = next_slot + dt.timedelta(days=1)
+                journal.publish_queue(state, self.config, Mock())
+                clock.return_value = next_slot + dt.timedelta(days=3)
                 journal.publish_queue(state, self.config, Mock())
                 released = conn.execute("SELECT status,telegram_id FROM issues WHERE scheduled_for=?",
                                         (next_slot.date().isoformat(),)).fetchone()

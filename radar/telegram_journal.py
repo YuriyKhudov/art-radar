@@ -35,7 +35,7 @@ TEST_STATE_BRANCH = "art-radar-journal-test-state"
 DEFAULT_TEST_DB = DEFAULT_DB.with_name("journal-test.sqlite3")
 QUEUE_DEPTH = 2
 QUEUE_BYTES = 40_000_000
-PUBLISH_UNTIL = dt.time(17)
+PUBLISH_ALERT = dt.timedelta(minutes=15)
 
 
 def now_moscow():
@@ -53,6 +53,14 @@ def release_slot(now, config, *, after_today=False):
 
 def release_time(config):
     return dt.time.fromisoformat(os.getenv("ART_RADAR_JOURNAL_TIME") or config["publish_time"])
+
+
+def last_due_slot(now, config):
+    day = release_slot(now, config)
+    scheduled = dt.datetime.combine(day, release_time(config), MOSCOW)
+    if now < scheduled:
+        scheduled -= dt.timedelta(days=config["interval_days"])
+    return scheduled
 
 
 def encode(value):
@@ -840,7 +848,9 @@ def send_request(method, data, token, files=()):
             except (OSError, ValueError):
                 rejected = {}
             if isinstance(rejected, dict) and rejected.get("ok") is False and rejected.get("error_code") == error.code:
-                raise TelegramRejected(f"Telegram явно отклонил публикацию (HTTP {error.code}).", error.code) from None
+                retry_after = (rejected.get("parameters") or {}).get("retry_after")
+                raise TelegramRejected(f"Telegram явно отклонил публикацию (HTTP {error.code}).",
+                                       error.code, retry_after) from None
     except (OSError, ValueError, KeyError, TypeError, HTTPException):
         pass
     raise RuntimeError("Telegram не подтвердил отправку. Сначала проверьте тему и разрешите ожидающий выпуск.")
@@ -1193,11 +1203,19 @@ def thaw_packets(packed, chat="", thread=None):
 
 def queue_status(journal, config, now):
     last, count, pending = journal.clock()
-    day = release_slot(now, config, after_today=now.time() >= PUBLISH_UNTIL)
+    day = release_slot(now, config)
     while journal.slot_claimed(day.isoformat()):
         day += dt.timedelta(days=config["interval_days"])
+    due = last_due_slot(now, config)
+    slot = due.date().isoformat()
+    overdue = None
+    if now - due >= PUBLISH_ALERT and due.date() >= dt.date.fromisoformat(config["cycle_start"]):
+        if pending or not journal.slot_claimed(slot):
+            overdue = {"slot": slot, "scheduled": due.isoformat(), "pending_issue": pending,
+                       "ready": bool(journal.conn.execute("SELECT 1 FROM ready_issues WHERE slot=?", (slot,)).fetchone())}
     return {"last_success": last, "published": count, "pending": pending, "collected_on": journal.setting("collected_on"),
             "next_slot": dt.datetime.combine(day, release_time(config), MOSCOW).isoformat(),
+            "overdue": overdue,
             "ready": [{"slot": slot, "prepared": prepared, "materials": count, "bytes": size}
                       for slot, prepared, count, size in journal.conn.execute("""
                         SELECT slot,prepared,json_array_length(items),length(packets) FROM ready_issues
@@ -1209,20 +1227,18 @@ def queue_status(journal, config, now):
 def prepare_queue(journal, config, archive, persist):
     now = now_moscow()
     today = now.date()
-    # Prevent a delayed preparation job from occupying the delivery window on a release day.
-    if release_slot(now, config) == today and dt.time(10, 45) <= now.time() < PUBLISH_UNTIL:
-        print("Окно публикации. Подготовка продолжится отдельным запуском.")
-        return
     if journal.daily(config, now):
         persist()
+    cutoff = last_due_slot(now, config).date().isoformat()
     with journal.conn:
         retired = journal.conn.execute("""
             DELETE FROM ready_issues WHERE slot<?
             AND NOT EXISTS (SELECT 1 FROM issues WHERE scheduled_for=slot AND status='pending')
-        """, (today.isoformat(),)).rowcount
+        """, (cutoff,)).rowcount
     if retired:
+        print(f"Резерв: закрыто просроченных слотов до {cutoff}: {retired}.", flush=True)
         persist()
-    start = release_slot(now, config, after_today=now.time() >= release_time(config))
+    start = release_slot(now, config)
     interval = dt.timedelta(days=config["interval_days"])
     slots = []
     day = start
@@ -1259,7 +1275,7 @@ def prepare_queue(journal, config, archive, persist):
         slot = day.isoformat()
         if slot in queued:
             continue
-        at = dt.datetime.combine(day, release_time(config), MOSCOW)
+        at = max(now, dt.datetime.combine(day, release_time(config), MOSCOW))
         theme = next_theme(config, offset)
         args = (pool, config, history, at)
         checks = {"verify": links, "article_checks": copies, "visual_checks": visuals, "reserve": reserve, "journal": journal}
@@ -1297,54 +1313,119 @@ def prepare_queue(journal, config, archive, persist):
     print(encode(queue_status(journal, config, now)))
 
 
+def issue_is_current(items, now, config):
+    today = now.astimezone(MOSCOW).date()
+    for row in items:
+        item = row["item"]
+        if any(item.get(key) and dt.date.fromisoformat(item[key][:10]) < today
+               for key in ("event_end", "deadline", "reserve_expires")):
+            return False
+        if item.get("published"):
+            published = dt.datetime.fromisoformat(item["published"])
+            if published > now:
+                return False
+            if (item.get("direction") == "news" and not item.get("event_end")
+                    and (today - published.astimezone(MOSCOW).date()).days > config["news_days"]):
+                return False
+    return True
+
+
+def notify_delay(journal, slot, reason, persist):
+    print(f"Art Radar · {slot} · {reason}", flush=True)
+    key = f"publication-alert:{slot}:{reason}"
+    if journal.setting(key) or not os.getenv("ART_RADAR_TEST_CHAT_ID"):
+        return
+    try:
+        token, chat = confirmed_test_chat()
+        message = send_request("sendMessage", {"chat_id": chat, "text": f"Art Radar · выпуск за {slot}. {reason}"}, token)
+    except (ValueError, RuntimeError):
+        print("Подтверждение личного уведомления не получено.", flush=True)
+        return
+    with journal.conn:
+        journal.put(key, str(message))
+    persist()
+
+
 def publish_queue(journal, config, persist):
     if os.getenv("ART_RADAR_JOURNAL_PUBLISH") != "1":
         return
     now = now_moscow()
-    slot = now.date().isoformat()
-    in_window = release_slot(now, config) == now.date() and release_time(config) <= now.time() < PUBLISH_UNTIL
+    scheduled = last_due_slot(now, config)
+    if scheduled.date() < dt.date.fromisoformat(config["cycle_start"]):
+        return
+    slot = scheduled.date().isoformat()
     pending = journal.clock()[2]
     plan = journal.deliveries.plan(f"issue:{pending}") if pending else None
-    if pending and (not plan or "slot" not in plan):
-        print(f"Выпуск №{pending} ожидает сверки старой отправки.")
+    if pending and not (plan and "slot" in plan):
+        notify_delay(journal, slot, "Ожидается сверка прежней отправки с Telegram.", persist)
         return
-    if pending and (not in_window or plan["slot"] != slot):
-        if plan["slot"] >= slot and now.time() < PUBLISH_UNTIL:
-            return
+    if pending and plan["slot"] != slot:
         receipts = [row[0] for row in journal.conn.execute(
             "SELECT telegram_id FROM visual_slots WHERE batch=? ORDER BY slot", (f"issue:{pending}",))]
         if None in receipts:
-            print(f"Выпуск №{pending} ожидает сверки с Telegram. Просроченные карточки не отправляются.")
+            notify_delay(journal, plan["slot"], "Неизвестен результат отправки. Нужна сверка с Telegram.", persist)
             return
         attempted = journal.conn.execute("SELECT attempted FROM issues WHERE id=?", (pending,)).fetchone()[0]
         journal.resolve(pending, next(iter(receipts), None), attempted, partial=len(receipts) != plan["size"])
         persist()
         pending = None
-    if not in_window or (not pending and journal.slot_claimed(slot)):
+    if not pending and journal.slot_claimed(slot):
         return
-    ready = journal.conn.execute("SELECT packets FROM ready_issues WHERE slot=?", (slot,)).fetchone()
+    ready = journal.conn.execute("SELECT packets,items FROM ready_issues WHERE slot=?", (slot,)).fetchone()
+    late = now - scheduled >= PUBLISH_ALERT
     if not ready:
-        print(f"На {slot} нет заранее подготовленного выпуска.")
+        if late:
+            notify_delay(journal, slot, "Готового выпуска нет. Подготовка продолжится отдельно.", persist)
+        else:
+            print(f"На {slot} пока нет готового выпуска.", flush=True)
+        return
+    if not issue_is_current(json.loads(ready[1]), now, config):
+        notify_delay(journal, slot, "Материалы утратили актуальность. Выпуск удержан.", persist)
+        if not pending:
+            with journal.conn:
+                journal.conn.execute("DELETE FROM ready_issues WHERE slot=?", (slot,))
+            persist()
+        return
+    retry_at = journal.setting(f"publication-retry:{slot}")
+    if retry_at and now < dt.datetime.fromisoformat(retry_at):
+        print(f"Выпуск за {slot} ждёт разрешённого времени повтора Telegram.", flush=True)
         return
     token, chat, thread = group_credentials()
-    destination = hashlib.sha256(f"{chat}\n{thread}".encode()).hexdigest()
+    destination = hashlib.sha256(f"{chat}\\n{thread}".encode()).hexdigest()
     if pending and plan["destination"] != destination:
-        raise ValueError("Чат или тема ожидающего выпуска изменились. Сверьте настройки доставки.")
+        notify_delay(journal, slot, "Изменился адрес доставки. Нужна сверка настроек.", persist)
+        return
     packets = thaw_packets(ready[0], chat, thread)
     issue = pending or journal.claim_ready(slot, now, destination, len(packets))
     if not issue:
         return
     if not pending:
+        with journal.conn:
+            journal.put(f"publication-scheduled:{issue}", scheduled.isoformat())
         persist()
     try:
         receipts = journal.deliveries.deliver(
             f"issue:{issue}", packets, lambda entry, root: transmit_visual(entry[0], root, token, entry[1]), persist)
-    except visual_issue.UnconfirmedCard as error:
-        print(f"Выпуск №{issue}. {error}")
+    except TelegramRejected as error:
+        if error.code == 429:
+            seconds = error.retry_after if type(error.retry_after) is int else 60
+            with journal.conn:
+                journal.put(f"publication-retry:{slot}", (now_moscow() + dt.timedelta(seconds=max(1, seconds))).isoformat())
+            persist()
+        notify_delay(journal, slot, f"Telegram отклонил отправку (HTTP {error.code}). Ожидается повторная проверка.", persist)
         return
+    except visual_issue.UnconfirmedCard:
+        notify_delay(journal, slot, "Неизвестен результат отправки. Нужна сверка с Telegram.", persist)
+        return
+    except RuntimeError:
+        notify_delay(journal, slot, "Неизвестен результат отправки. Нужна сверка с Telegram.", persist)
+        raise
     journal.resolve(issue, receipts[0], now_moscow())
     persist()
     print(f"Выпуск №{issue} за {slot} подтверждён Telegram. Сообщений: {len(receipts)}.")
+    if late:
+        notify_delay(journal, slot, "Планировщик опоздал. Выпуск восстановлен и доставлен.", persist)
+
 
 
 def main():

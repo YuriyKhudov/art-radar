@@ -46,7 +46,8 @@ on:
   schedule:
     - cron: "17 2,15,18 * * *"
     - cron: "0 8 * * *"
-    - cron: "17,43 8-13 * * *"
+    - cron: "15,43 8-13 * * *"
+    - cron: "37 6,7,14-23 * * *"
 
 permissions:
   contents: read
@@ -367,25 +368,13 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Установить средства подготовки журнала
-        if: github.event.schedule == '17 2,15,18 * * *' || inputs.mode == 'prepare_queue'
-        run: python -m pip install "Pillow==12.3.0" "trafilatura==2.3.1" "Protego==0.7.0"
-      - name: Собрать и сохранить готовые выпуски
-        if: github.event.schedule == '17 2,15,18 * * *' || inputs.mode == 'prepare_queue'
-        env:
-          ART_RADAR_JOURNAL_TIME: ${{ vars.ART_RADAR_JOURNAL_TIME }}
-          ART_RADAR_JOURNAL_FORMAT: ${{ vars.ART_RADAR_JOURNAL_FORMAT }}
-          ART_RADAR_CLOUDFLARE_API_TOKEN: ${{ secrets.ART_RADAR_CLOUDFLARE_API_TOKEN }}
-          ART_RADAR_CLOUDFLARE_ACCOUNT_ID: ${{ secrets.ART_RADAR_CLOUDFLARE_ACCOUNT_ID }}
-          JOURNAL_VK_ACCESS_TOKEN: ${{ secrets.JOURNAL_VK_ACCESS_TOKEN }}
-          JOURNAL_YOUTUBE_API_KEY: ${{ secrets.JOURNAL_YOUTUBE_API_KEY }}
-        run: python -m radar.telegram_journal --db journal-state/journal.sqlite3 --git-state prepare-queue
       - name: Отправить готовый выпуск или проверить права бота
-        if: (github.event_name == 'schedule' && github.event.schedule != '17 2,15,18 * * *') || inputs.mode == 'prepare_group'
+        if: github.event_name == 'schedule' || inputs.mode == 'prepare_group'
         env:
           EVENT: ${{ github.event_name }}
           ART_RADAR_JOURNAL_PUBLISH: ${{ vars.ART_RADAR_JOURNAL_PUBLISH }}
           ART_RADAR_JOURNAL_TIME: ${{ vars.ART_RADAR_JOURNAL_TIME }}
+          ART_RADAR_TEST_CHAT_ID: ${{ secrets.ART_RADAR_TEST_CHAT_ID }}
           JOURNAL_TELEGRAM_TOKEN: ${{ secrets.JOURNAL_TELEGRAM_TOKEN }}
           JOURNAL_TELEGRAM_CHAT: ${{ secrets.JOURNAL_TELEGRAM_CHAT }}
           JOURNAL_TELEGRAM_TOPIC: ${{ secrets.JOURNAL_TELEGRAM_TOPIC }}
@@ -396,6 +385,19 @@ jobs:
           command=publish-queue
           if [[ "$EVENT" == workflow_dispatch ]]; then command=prepare-group; fi
           python -m radar.telegram_journal --db journal-state/journal.sqlite3 --git-state "$command"
+      - name: Установить средства подготовки журнала
+        if: "!cancelled() && (github.event.schedule == '17 2,15,18 * * *' || inputs.mode == 'prepare_queue')"
+        run: python -m pip install "Pillow==12.3.0" "trafilatura==2.3.1" "Protego==0.7.0"
+      - name: Собрать и сохранить готовые выпуски
+        if: "!cancelled() && (github.event.schedule == '17 2,15,18 * * *' || inputs.mode == 'prepare_queue')"
+        env:
+          ART_RADAR_JOURNAL_TIME: ${{ vars.ART_RADAR_JOURNAL_TIME }}
+          ART_RADAR_JOURNAL_FORMAT: ${{ vars.ART_RADAR_JOURNAL_FORMAT }}
+          ART_RADAR_CLOUDFLARE_API_TOKEN: ${{ secrets.ART_RADAR_CLOUDFLARE_API_TOKEN }}
+          ART_RADAR_CLOUDFLARE_ACCOUNT_ID: ${{ secrets.ART_RADAR_CLOUDFLARE_ACCOUNT_ID }}
+          JOURNAL_VK_ACCESS_TOKEN: ${{ secrets.JOURNAL_VK_ACCESS_TOKEN }}
+          JOURNAL_YOUTUBE_API_KEY: ${{ secrets.JOURNAL_YOUTUBE_API_KEY }}
+        run: python -m radar.telegram_journal --db journal-state/journal.sqlite3 --git-state prepare-queue
       - name: Записать результат сверки
         if: inputs.mode == 'confirmed' || inputs.mode == 'absent'
         env:
