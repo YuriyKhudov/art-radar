@@ -146,6 +146,7 @@ jobs:
         with:
           name: art-radar-journal-preview
           path: journal-preview/
+          retention-days: 7
 
   check_editor:
     if: github.event_name == 'workflow_dispatch' && inputs.mode == 'check_editor'
@@ -169,6 +170,7 @@ jobs:
         with:
           name: art-radar-editor-check
           path: journal-preview/editor-check.json
+          retention-days: 1
 
   check_platforms:
     if: github.event_name == 'workflow_dispatch' && inputs.mode == 'check_platforms'
@@ -291,6 +293,7 @@ jobs:
         with:
           name: art-radar-queue-test
           path: queue-test/journal.sqlite3
+          retention-days: 1
 
   queue_test_publish:
     needs: queue_test_prepare

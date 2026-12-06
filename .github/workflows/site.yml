@@ -1,9 +1,12 @@
-# Сайт Art Radar: собирается при каждой правке и каждый час заново (свежие видео, статьи, ярмарки).
+# Сайт Art Radar: собирается при изменениях проекта и каждый час заново (свежие видео, статьи, ярмарки).
 name: Сайт Art Radar
 
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - README.md
+      - docs/**
   schedule:
     - cron: "17 * * * *"
   workflow_dispatch:
@@ -36,6 +39,7 @@ jobs:
       - uses: actions/upload-pages-artifact@v3
         with:
           path: _site
+          retention-days: 1
 
   deploy:
     needs: build
