@@ -26,7 +26,7 @@ from http.client import HTTPException
 from pathlib import Path
 
 from radar import (artist_pages, artist_radar, editorial, editorial_sources as sources, journal_articles,
-                   journal_archive, journal_cover, journal_reserve, journal_visuals, visual_issue)
+                   journal_archive, journal_cover, journal_reserve, journal_visuals, visual_issue, worker_publisher)
 
 MOSCOW = dt.timezone(dt.timedelta(hours=3), "MSK")
 DEFAULT_DB = sources.ROOT.parent / "data" / "journal.sqlite3"
@@ -509,6 +509,9 @@ def prepare(pool, config, history, now, theme, sequence, verify, article_checks=
     if visual_checks:
         visual["policy"] = journal_visuals.POLICY
         visual["editorial_fallback"] = bool(config.get("selection"))
+        if visual["editorial_fallback"] and not any(
+                card["images"] or card["video"] or card["editorial_cover"] for card in visual["cards"]):
+            visual["cards"][0].update(editorial_cover=True, video_link=False)
     return picked, {"theme": theme, "html": text, "cover": image, "items": excluded + audit,
                     "visual": visual}
 
@@ -849,7 +852,7 @@ def send(issue, token, chat, thread, photo=None):
     return send_request(method, data, token, files)
 
 
-def send_request(method, data, token, files=()):
+def telegram_payload(data, files):
     if files:
         boundary = uuid.uuid4().hex
         parts = [f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{value}\r\n'.encode()
@@ -859,9 +862,13 @@ def send_request(method, data, token, files=()):
             mime = "video/mp4" if filename.endswith(".mp4") else "image/jpeg"
             parts.extend([(header + f'Content-Type: {mime}\r\n\r\n').encode(), photo, b'\r\n'])
         parts.append(f'--{boundary}--\r\n'.encode())
-        body, headers = b"".join(parts), {"Content-Type": f"multipart/form-data; boundary={boundary}"}
-    else:
-        body, headers = urllib.parse.urlencode(data).encode(), {}
+        return b"".join(parts), f"multipart/form-data; boundary={boundary}"
+    return urllib.parse.urlencode(data).encode(), "application/x-www-form-urlencoded"
+
+
+def send_request(method, data, token, files=()):
+    body, mime = telegram_payload(data, files)
+    headers = {"Content-Type": mime}
     request = urllib.request.Request(f"https://api.telegram.org/bot{token}/{method}", data=body, headers=headers)
     try:
         with urllib.request.urlopen(request, timeout=30) as response:
@@ -1310,6 +1317,7 @@ def status_summary(report):
 
 
 def prepare_queue(journal, config, archive, persist):
+    sync_publisher(journal, config, persist)
     now = now_moscow()
     today = now.date()
     if journal.daily(config, now):
@@ -1406,6 +1414,7 @@ def prepare_queue(journal, config, archive, persist):
                                  (slot, now_moscow().isoformat(), encode(batch), packets))
         history.extend(c.item for c in picked)
         persist()
+        sync_publisher(journal, config, persist)
     print(encode(queue_status(journal, config, now)))
 
 
@@ -1442,8 +1451,78 @@ def notify_delay(journal, slot, reason, persist):
     persist()
 
 
+def configured_publisher():
+    url = os.getenv("ART_RADAR_PUBLISHER_URL")
+    return worker_publisher.Publisher(url, os.getenv("ART_RADAR_PUBLISHER_KEY")) if url else None
+
+
+def sync_publisher(journal, config, persist, *, tick=False):
+    publisher = configured_publisher()
+    if not publisher:
+        return False
+    if journal.clock()[2]:
+        raise ValueError("Сначала требуется сверить незавершённую отправку из SQLite")
+    _, chat, thread = group_credentials()
+    ready = {slot: (packed, items) for slot, packed, items in journal.conn.execute(
+        "SELECT slot,packets,items FROM ready_issues")}
+
+    def import_deliveries(states):
+        for slot, state in states.items():
+            if state["status"] != "sent" or journal.confirmed(slot):
+                continue
+            if slot not in ready:
+                raise ValueError(f"Отправленный Cloudflare слот {slot} отсутствует в SQLite")
+            packed, items = ready.pop(slot)
+            if state["digest"] != worker_publisher.packet_digest(slot, packed, chat, thread):
+                raise ValueError(f"Несовпадение контрольной суммы выпуска за {slot}")
+            ids = state["receipts"]
+            if (len(ids) != len(thaw_packets(packed)) or len(set(ids)) != len(ids)
+                    or any(type(value) is not int or value <= 0 for value in ids)):
+                raise ValueError("Некорректные подтверждения Telegram в Cloudflare")
+            sent = dt.datetime.fromisoformat(state["sent"].replace("Z", "+00:00")).astimezone(MOSCOW).isoformat()
+            destination = hashlib.sha256(f"{chat}\\n{thread}".encode()).hexdigest()
+            with journal.conn:
+                issue = journal.conn.execute("""
+                    INSERT INTO issues (status,attempted,sent,telegram_id,items,scheduled_for)
+                    VALUES ('sent',?,?,?,?,?)
+                """, (sent, sent, ids[0], items, slot)).lastrowid
+                batch = f"issue:{issue}"
+                journal.deliveries.record(batch, {"slot": slot, "destination": destination,
+                                                   "size": len(ids), "publisher": "cloudflare"})
+                journal.conn.executemany("INSERT INTO visual_slots VALUES (?,?,?)",
+                                         [(batch, index, receipt) for index, receipt in enumerate(ids, 1)])
+                journal.editorial_reserve.remove(row["url"] for row in json.loads(items))
+                journal.conn.execute("DELETE FROM ready_issues WHERE slot=?", (slot,))
+            persist()
+            print(f"Выпуск №{issue} за {slot} подтверждён Telegram через Cloudflare: {ids}.", flush=True)
+
+    states = publisher.states()
+    import_deliveries(states)
+    now = now_moscow()
+    first = first_queue_slot(now, config).isoformat()
+    for slot, state in states.items():
+        if slot < first and (state["status"] == "sending" or state["status"] != "sent" and state["receipts"]):
+            raise ValueError(f"Нужна сверка прежнего выпуска Cloudflare за {slot}")
+    for slot, (packed, items) in ready.items():
+        if slot < first or journal.slot_claimed(slot):
+            continue
+        digest = worker_publisher.packet_digest(slot, packed, chat, thread)
+        if states.get(slot, {}).get("digest") == digest:
+            continue
+        due = dt.datetime.combine(dt.date.fromisoformat(slot), release_time(config), MOSCOW)
+        expires = worker_publisher.expiry(json.loads(items), due, config)
+        if expires > max(now, due):
+            publisher.upload(slot, digest, expires, thaw_packets(packed, chat, thread), telegram_payload)
+    if tick:
+        print(encode(publisher.tick()), flush=True)
+        import_deliveries(publisher.states())
+    return True
+
+
 def publish_queue(journal, config, persist):
     if os.getenv("ART_RADAR_JOURNAL_PUBLISH") != "1":
+        return
+    if sync_publisher(journal, config, persist, tick=True):
         return
     now = now_moscow()
     scheduled = last_due_slot(now, config)
@@ -1560,6 +1639,11 @@ def main():
     test_send.add_argument("--test-db", type=Path, default=DEFAULT_TEST_DB)
     test_send.add_argument("--variant", choices=("legacy", "rich", "classic"), default=visual_issue.DEFAULT_FORMAT)
     test_send.add_argument("--update", action="store_true", help="Обновить уже подтверждённый личный Rich Messages")
+    worker_reconcile = commands.add_parser("publisher-reconcile", help="Сверить отправку Cloudflare с Telegram")
+    worker_reconcile.add_argument("slot", type=dt.date.fromisoformat)
+    worker_outcome = worker_reconcile.add_mutually_exclusive_group(required=True)
+    worker_outcome.add_argument("--sent", type=int)
+    worker_outcome.add_argument("--absent", action="store_true")
     reconcile = commands.add_parser("reconcile", help="Сверка с Telegram после прерванной отправки")
     reconcile.add_argument("issue", type=int)
     outcome = reconcile.add_mutually_exclusive_group(required=True)
@@ -1657,6 +1741,12 @@ def main():
             if args.summary and (summary := os.getenv("GITHUB_STEP_SUMMARY")):
                 with open(summary, "a", encoding="utf-8") as page:
                     page.write(status_summary(report))
+        elif args.command == "publisher-reconcile":
+            publisher = configured_publisher()
+            if not publisher or args.sent is not None and args.sent <= 0:
+                raise ValueError("Нужен настроенный сервер и положительный Telegram message_id")
+            publisher.reconcile(args.slot.isoformat(), args.sent)
+            sync_publisher(journal, config, persist)
         elif args.command == "reconcile":
             key = f"issue:{args.issue}"
             if journal.deliveries.plan(key) is not None:
