@@ -122,6 +122,9 @@ def shorten(text, length):
 
 
 class RulesEditor:
+    def __init__(self, soft=False):
+        self.soft = soft
+
     def edit(self, raw, source):
         if raw.get("reviewed"):
             direction = "archive" if raw["type"] == "archive" else raw.get("direction", "news")
@@ -155,7 +158,8 @@ class RulesEditor:
         text = title + " " + evidence
         if source.get("general_media") and not VISUAL_ART.search(text):
             return None, "В общей культурной ленте нет темы изобразительного искусства"
-        if raw["kind"] == "video" and len(words(title)) < 3 and not ART.search(title):
+        generic_title = raw["kind"] == "video" and len(words(title)) < 3 and not ART.search(title)
+        if generic_title and not (self.soft and ART.search(evidence)):
             return None, "У ролика нет конкретной темы в заголовке"
         is_author_story = source.get("direction") == "people" and "мастерск" in text.lower() and raw.get("seconds", 0) >= 480
         if not ART.search(text) and not is_author_story and not (
@@ -170,6 +174,9 @@ class RulesEditor:
         direction, signals = self.classify({**raw, "title": title}, source, text)
         if raw.get("archive_index") and source.get("archive_indexes"):
             direction, signals = "archive", "Материал в образовательном архиве издания."
+        adjacent = not direction and self.soft and ART.search(text)
+        if adjacent:
+            direction, signals = "people", "Автор или произведение в центре художественного материала."
         if not direction:
             return None, "Не найдена подходящая рубрика"
         words_available = 25
@@ -200,7 +207,8 @@ class RulesEditor:
                 "why": f"Рубрика «{DIRECTIONS[direction][2:]}» по описанию источника. {signals}",
                 "direction": direction, "rubric": DIRECTIONS[direction], "lang": "ru", "access": access,
                 "type": "archive" if raw.get("archive_index") else "news",
-                "topics": source.get("topics", []), "usefulness": relevance[direction],
+                "topics": source.get("topics", []), "usefulness": relevance[direction]
+                - (0.4 if adjacent else 0) - (0.3 if self.soft and generic_title else 0),
                 "originality": min(4.7, 3.7 + len(words(evidence) - words(title)) / 27)}, ""
 
     @staticmethod
@@ -290,7 +298,8 @@ DIGITAL_FOCUS = re.compile(r"\b(?:gta|gamedev|game\s+design|concept\s+art|3d|pro
 
 
 def assess(items, config, now, history=(), provider=None):
-    provider = provider or RulesEditor()
+    selection = config.get("selection", {})
+    provider = provider or RulesEditor(soft=bool(selection))
     catalog = {source["id"]: source for source in config["sources"] if source.get("enabled")}
     candidates, report = [], []
     today = now.astimezone(MOSCOW).date()
@@ -317,10 +326,13 @@ def assess(items, config, now, history=(), provider=None):
             published = dt.datetime.fromisoformat(item["published"]) if item.get("published") else None
             day_age = (today - published.astimezone(MOSCOW).date()).days if published else None
             outside = day_age is None or day_age > config["news_days"]
+            evergreen = selection and item["direction"] in {"practice", "people", "archive", "studio"}
             expires = item.get("reserve_expires")
             if config.get("accumulate_reserve") and not expires and outside:
                 window = journal_reserve.expiry(item, today, config["news_days"])
-                if window and window[0] not in {"news", "event"} and (day_age is not None or item.get("archive_index")):
+                if window and window[0] not in {"news", "event"} and (
+                        day_age is not None or item.get("archive_index")
+                        or selection and item["direction"] in {"practice", "people", "archive"}):
                     item = {**item, "reserve_bucket": window[0], "reserve_expires": window[1].isoformat()}
                     expires = item["reserve_expires"]
             in_reserve = bool(expires and dt.date.fromisoformat(expires) >= today
@@ -329,10 +341,14 @@ def assess(items, config, now, history=(), provider=None):
                 reason = "Дата публикации ещё не наступила"
             elif item.get("event_end") and dt.date.fromisoformat(item["event_end"][:10]) < today:
                 reason = "Выставка или событие завершились"
-            elif item["type"] == "news" and outside and not in_reserve:
+            elif item["type"] == "news" and outside and not in_reserve and not evergreen:
                 reason = "Материал вне семидневного окна или без даты"
             elif item.get("deadline") and dt.date.fromisoformat(item["deadline"]) < today:
                 reason = "Срок подачи истёк"
+            elif (selection and item["kind"] == "article"
+                  and (source["lang"] != "ru" or item.get("language", item["lang"]).lower().split("-")[0] != "ru")
+                  and sources.canonical(item["url"]) not in config.get("russian_editions", {})):
+                reason = "Подтверждённая полная русская версия статьи отсутствует"
             elif not all(sources.CYRILLIC.search(item.get(field, "")) for field in ("title", "summary", "why")):
                 reason = "Требуется русская редактура"
             elif item["kind"] == "video" and item["lang"] != "ru" and not item.get("verified_visual") and (
@@ -340,12 +356,12 @@ def assess(items, config, now, history=(), provider=None):
                     or item.get("translation") not in {"ru_audio", "ru_subtitles", "none"}
                     or item.get("translation") == "none" and not item.get("visual")):
                 reason = "Русскоязычное сопровождение не проверено или ролик трудно понять без перевода"
-            elif (item["kind"] == "video" and config.get("require_video_duration") and not item.get("duration")
+            elif (not selection and item["kind"] == "video" and config.get("require_video_duration") and not item.get("duration")
                   and not (source.get("artist_id") or source.get("creator"))):
                 reason = "Ролик без хронометража не подтверждён авторским каналом"
             elif item["access"] == "paid":
                 reason = "Платный доступ"
-            if outside and in_reserve:
+            if outside and (in_reserve or evergreen):
                 item["from_reserve"] = True
         if reason:
             report.append({"url": raw["url"], "title": raw["title"], "source": raw["source"], "decision": reason,
@@ -361,10 +377,16 @@ def assess(items, config, now, history=(), provider=None):
         metrics = {"usefulness": item["usefulness"], "originality": item["originality"],
                    "language": language, "source": source["priority"], "freshness": freshness}
         score = round(sum(metrics[name] * weight / 5 for name, weight in WEIGHTS.items()), 2)
+        if selection:
+            artist = item.get("artist_radar") or {}
+            score += artist_radar.BONUS.get(artist.get("tier"), 0)
+            if item["kind"] == "video" and not item.get("duration"):
+                score -= selection["unknown_duration_penalty"]
+            score = round(min(100, score), 2)
         candidate = Candidate(item, source, sources.canonical(item["url"]), words(raw["title"]), metrics, score, day_age)
         if any(duplicates(candidate, old) for old in history):
             report.append(candidate.audit("Материал или тот же сюжет уже опубликован"))
-        elif score < config["minimum_score"]:
+        elif score < selection.get("reserve_minimum", config["minimum_score"]):
             report.append(candidate.audit("Оценка ниже редакционного порога"))
         else:
             candidates.append(candidate)
@@ -372,7 +394,29 @@ def assess(items, config, now, history=(), provider=None):
 
 
 def select(candidates, config, theme=None, verify=None, history=(), now=None, reserve=False, visual=False):
+    rules = config.get("selection")
+    if not rules:
+        return select_tier(candidates, config, theme, verify, history, now, reserve, visual)
+    for tier, floor in enumerate((rules["main_minimum"], rules["extended_minimum"],
+                                  rules["reserve_minimum"], rules["reserve_minimum"])):
+        eligible = [card for card in candidates if card.score >= floor and (
+            tier >= 2 or card.direction != "archive" and
+            (tier == 1 or card.fresh and card.age <= rules["main_days"]))]
+        picked, rows = select_tier(eligible, config, theme, verify, history, now, tier > 0, visual, tier=tier)
+        if picked:
+            audited = {row["url"] for row in rows}
+            rows.extend(card.audit("Не понадобился на выбранном уровне") for card in candidates
+                        if card.item["url"] not in audited)
+            for row in rows:
+                row["selection_tier"] = ("main", "extended", "reserve", "reserve")[tier]
+            return picked, rows
+    return [], rows + [card.audit("Оценка ниже редакционного порога") for card in candidates if card not in eligible]
+
+
+def select_tier(candidates, config, theme, verify, history, now, reserve, visual, *, tier=None):
     picked, rejected = [], {}
+    rules = config.get("selection", {})
+    minimum = rules["short_items"] if tier == 3 else config["min_items"]
     rubrics, providers, month_rubrics, month_providers = Counter(), Counter(), Counter(), Counter()
     month_streams, streams = Counter(), Counter()
     publishers = {source["id"]: source.get("publisher", source["id"]) for source in config["sources"]}
@@ -396,17 +440,17 @@ def select(candidates, config, theme=None, verify=None, history=(), now=None, re
             if any(duplicates(candidate, prior.item) for prior in picked):
                 rejected[candidate.key] = "Другой материал о том же сюжете выбран в выпуск"
                 continue
-            if providers[candidate.publisher] >= (2 if theme else 1):
+            if tier is None and providers[candidate.publisher] >= (2 if theme else 1):
                 continue
-            if not theme and rubrics[rubric] >= 2:
+            if tier is None and not theme and rubrics[rubric] >= 2:
                 continue
-            if visual and picked and preview_only(picked[-1].item) and preview_only(candidate.item):
+            if tier is None and visual and picked and preview_only(picked[-1].item) and preview_only(candidate.item):
                 continue
             archive_floor = config["extra_score"] if reserve and candidate.item.get("archive_index") else config["archive_score"]
-            if not theme and rubric == "archive" and (rubrics["archive"] or candidate.score < archive_floor
+            if not theme and tier is None and rubric == "archive" and (rubrics["archive"] or candidate.score < archive_floor
                                                        or (position < config["min_items"] - 1 and not reserve)):
                 continue
-            if position >= config["min_items"] and candidate.score < config["extra_score"]:
+            if position >= minimum and candidate.score < config["extra_score"]:
                 continue
             eligible.append(candidate)
         if not eligible:
@@ -442,6 +486,9 @@ def select(candidates, config, theme=None, verify=None, history=(), now=None, re
                       - min(24, 7 * month_providers[card.publisher])
                       + (3 if card.russian == russian_needed else 0) + artist_boost + style_boost + stream_balance)
             digital = bool(DIGITAL_FOCUS.search(f"{card.item['title']} {card.item.get('evidence', '')}"))
+            if tier is not None:
+                return (rating - 8 * digital - 17 * providers[card.publisher]
+                        + (4 if card.russian else 0) + (2 if card.non_us else 0))
             return completes_visual_issue, not digital, featured, rating
 
         eligible.sort(key=priority, reverse=True)
@@ -463,13 +510,25 @@ def select(candidates, config, theme=None, verify=None, history=(), now=None, re
     short_issue = reserve and len(picked) == 2 and all(p.score >= config["extra_score"] for p in picked)
     has_media = any((p.item.get("journal_visual") or {}).get("images")
                     or (p.item.get("journal_visual") or {}).get("video") for p in picked)
-    if ((len(picked) < config["min_items"] and not short_issue) or not any(p.russian for p in picked)
-            or not any(p.non_us for p in picked) or visual and not has_media
-            or not theme and (len(rubrics) < 2 or not reserve and not any(p.fresh for p in picked))):
+    composition = ""
+    if len(picked) < minimum and not (tier is None and short_issue):
+        composition = "Недостаточно проверенных материалов для минимального состава"
+    elif not any(p.russian for p in picked):
+        composition = "В выпуске нет материала с русским оригиналом или проверенным переводом"
+    elif tier is None:
+        if not any(p.non_us for p in picked):
+            composition = "Источники не соответствуют условию географии выпуска"
+        elif visual and not has_media:
+            composition = "В выпуске нет проверенной иллюстрации или видео"
+        elif not theme and len(rubrics) < 2:
+            composition = "В выпуске недостаточно разных рубрик"
+        elif not theme and not reserve and not any(p.fresh for p in picked):
+            composition = "В выпуске нет свежих материалов"
+    if composition:
         picked = []
     report = [candidate.audit("Выбран в выпуск" if candidate in picked else rejected.get(candidate.key) or
                               ("Другая тема" if theme and theme not in candidate.item.get("topics", []) else
-                               "Не вошёл по балансу рубрик, языка и источников либо выпуск не набрал минимум"))
+                               composition or "Уступил по суммарному рейтингу или выпуск уже заполнен"))
               for candidate in candidates]
     for candidate, row in zip(candidates, report):
         if candidate in picked:
@@ -629,7 +688,8 @@ def render_visual(picked, config, theme, now):
             (value for value in card["summaries"] if value and length(html.escape(value)) <= 200), "")
         section = "🎨 Художник в поле зрения" if feature and article else custom.get("section", card["heading"])
         checked = item.get("journal_visual")
-        output.append({"section": section, "artist": feature if article else None, "title": card["title"],
+        output.append({"editorial_cover": bool(checked and checked.get("editorial_cover")),
+                       "date": now.astimezone(MOSCOW).strftime("%d.%m.%Y"), "section": section, "artist": feature if article else None, "title": card["title"],
                        "summary": summary, "article": bool(article), "byline": card["byline"],
                        "action": "Читать оригинал" if article else card["action"],
                        "actions": card["actions"],
@@ -637,7 +697,7 @@ def render_visual(picked, config, theme, now):
                        "images": checked["images"] if checked else visual_assets(item, config),
                        "video_link": bool(checked and checked.get("video_link")),
                        "video": checked["video"] if checked else custom.get("native_video") if item["kind"] == "video" else None})
-    return {"header": "\n".join(header), "cards": output}
+    return {"header": "\n".join(header), "date": now.astimezone(MOSCOW).strftime("%d.%m.%Y"), "cards": output}
 
 
 def render(picked, config, theme=None, url_check=None, now=None):

@@ -99,17 +99,20 @@ class RegistryTests(unittest.TestCase):
         self.assertIsNone(artist.russian_facts(item, REGISTRY))
         with patch.object(artist.translate, "ask", return_value="Ева Новик пишет портреты маслом на холсте и наносит краску мастихином."):
             artist.translate_articles([item], CONFIG, NOW)
-        candidates, notes = editorial.assess([item], CONFIG, NOW)
+        _, blocked = editorial.assess([item], CONFIG, NOW)
+        self.assertEqual(blocked[0]["decision"], "Подтверждённая полная русская версия статьи отсутствует")
+        legacy = {key: value for key, value in CONFIG.items() if key != "selection"}
+        candidates, notes = editorial.assess([item], legacy, NOW)
         self.assertFalse(notes)
         self.assertIn("Работы", candidates[0].item["title"])
         self.assertEqual(candidates[0].item["original_title"], item["title"])
         self.assertIn("мастихином", candidates[0].item["summary"])
         older = {**item, "published": "2026-08-18T11:30:00+00:00"}
-        self.assertFalse(editorial.assess([older], CONFIG, NOW)[0])
+        self.assertFalse(editorial.assess([older], legacy, NOW)[0])
         ordinary = {**item, "source": "colossal"}
         ordinary.pop("artist_radar")
         self.assertEqual(journal.combine([item], [ordinary]), [item])
-        self.assertFalse(editorial.assess([item], CONFIG, NOW, history=[candidates[0].item])[0])
+        self.assertFalse(editorial.assess([item], legacy, NOW, history=[candidates[0].item])[0])
 
     def test_foreign_video_requires_evidence_and_does_not_guess_subtitles(self):
         raw = {**example_discovery(), "kind": "video", "duration": "3:20", "seconds": 200,

@@ -33,7 +33,7 @@ DEFAULT_DB = sources.ROOT.parent / "data" / "journal.sqlite3"
 STATE_BRANCH = "art-radar-journal-state"
 TEST_STATE_BRANCH = "art-radar-journal-test-state"
 DEFAULT_TEST_DB = DEFAULT_DB.with_name("journal-test.sqlite3")
-QUEUE_DEPTH = 2
+QUEUE_DEPTH = 5
 QUEUE_BYTES = 40_000_000
 PUBLISH_ALERT = dt.timedelta(minutes=15)
 
@@ -61,6 +61,11 @@ def last_due_slot(now, config):
     if now < scheduled:
         scheduled -= dt.timedelta(days=config["interval_days"])
     return scheduled
+
+
+def first_queue_slot(now, config):
+    due = last_due_slot(now, config).date()
+    return max(due, dt.date.fromisoformat(config["cycle_start"]))
 
 
 def encode(value):
@@ -227,6 +232,12 @@ class Journal:
             SELECT 1 FROM issues WHERE scheduled_for=? OR (status='sent' AND substr(sent,1,10)=?)
         """, (slot, slot)).fetchone() is not None
 
+    def confirmed(self, slot):
+        return bool(self.conn.execute("""
+            SELECT 1 FROM issues WHERE status='sent' AND telegram_id>0
+                AND (scheduled_for=? OR (scheduled_for IS NULL AND substr(sent,1,10)=?))
+        """, (slot, slot)).fetchone())
+
     def claim_ready(self, slot, now, destination, size):
         with self.conn:
             self.conn.execute("BEGIN IMMEDIATE")
@@ -385,7 +396,8 @@ def prepare(pool, config, history, now, theme, sequence, verify, article_checks=
     if reserve is not None:
         pool = combine(pool, reserve.pool(now))
     cards, excluded = editorial.assess(pool, config, now, history)
-    if visual_checks:
+    lazy_visuals = visual_checks and config.get("selection") and not visual_checks.replay
+    if visual_checks and not lazy_visuals:
         candidates = [card for card in cards if not theme or theme in card.item.get("topics", [])]
         checked_cards = []
         if journal:
@@ -447,15 +459,38 @@ def prepare(pool, config, history, now, theme, sequence, verify, article_checks=
                 True if article or not url_check else url_check(card.item["url"], card.source["domains"]))
         return verified[card.key]
 
-    picked, audit = editorial.select(cards, config, theme, validate if verify or article_checks else None, history, now,
+    def qualify(card):
+        passed = validate(card)
+        if passed is not True or not lazy_visuals or "journal_visual" in card.item:
+            return passed
+        if journal and card.key not in visual_checks.results:
+            saved = journal.prepared("visual", card, config)
+            if saved:
+                visual_checks.results[card.key] = saved
+        review = visual_checks.check(card)
+        if review.get("reason"):
+            review = {**review, "images": [], "video": None, "video_link": False,
+                      "editorial_cover": True, "quality": 0}
+        elif journal and (review["images"] or review["video"]):
+            journal.remember("visual", card, config, review)
+        card.item["journal_visual"] = review
+        return True
+
+    picked, audit = editorial.select(cards, config, theme, qualify if verify or article_checks or lazy_visuals else None, history, now,
                                      reserve=reserve is not None or replay_reserve, visual=visual_checks is not None)
     if reserve is not None:
         with reserve.connection:
             reserve.confirm([key for key, passed in verified.items() if passed is True], now)
     if visual_checks:
-        investigated = {card.item["url"]: card.item["journal_visual"] for card in cards}
+        if lazy_visuals and journal:
+            journal.remember_images(visual_checks.files)
+            visual_checks.files.clear()
+        investigated = {card.item["url"]: card.item["journal_visual"] for card in cards if "journal_visual" in card.item}
         for row in audit:
-            row["visual_review"] = visual_audit(investigated[row["url"]])
+            if review := investigated.get(row["url"]):
+                row["visual_review"] = visual_audit(review)
+                if review.get("editorial_cover"):
+                    row["visual_review"]["fallback_reason"] = review["reason"]
     if not picked:
         return picked, {"theme": theme, "items": excluded + audit}
     selected_rows = {row["url"]: row for row in audit if row["decision"] == "Выбран в выпуск"}
@@ -473,6 +508,7 @@ def prepare(pool, config, history, now, theme, sequence, verify, article_checks=
     visual = editorial.render_visual(picked, config, theme, now)
     if visual_checks:
         visual["policy"] = journal_visuals.POLICY
+        visual["editorial_fallback"] = bool(config.get("selection"))
     return picked, {"theme": theme, "html": text, "cover": image, "items": excluded + audit,
                     "visual": visual}
 
@@ -506,12 +542,15 @@ def verified_visual_issue(visual):
     cards = visual.get("cards", [])
     if visual.get("policy") != journal_visuals.POLICY or not 2 <= len(cards) <= 4:
         return False
-    if not any(card.get("images") or card.get("video") for card in cards):
+    if not any(card.get("images") or card.get("video") or card.get("editorial_cover") for card in cards):
         return False
-    if any(a.get("video_link") and b.get("video_link") for a, b in zip(cards, cards[1:])):
+    if not visual.get("editorial_fallback") and any(
+            a.get("video_link") and b.get("video_link") for a, b in zip(cards, cards[1:])):
         return False
     for card in cards:
         assets = [card["video"]] if card.get("video") else card.get("images", [])
+        if not assets and card.get("editorial_cover") and visual.get("editorial_fallback"):
+            continue
         if not assets and card.get("video_link") and not card.get("article") and journal_visuals.video_permalink(card["url"]):
             continue
         if not assets or any(not re.fullmatch(r"[a-f0-9]{64}", asset.get("sha256", "")) for asset in assets):
@@ -913,6 +952,11 @@ def visual_packets(plan, chat, thread, config, image_cache=None, prepared_image=
 
     def load(card):
         key = card["url"]
+        if key not in image_cache and card.get("editorial_cover"):
+            edition = {"date": card["date"], "tiles": [{"title": card["title"], "section": "Подборка журнала"}]}
+            body, _ = journal_cover.compose(edition)
+            return [({"credit": "Типографика Art Radar", "url": editorial.SITE,
+                      "license": "Редакционная графика", "aspect": 1080 / 549}, body)]
         if key not in image_cache:
             movie = licensed_video(card.get("video"), config)
             if movie:
@@ -946,7 +990,9 @@ def visual_packets(plan, chat, thread, config, image_cache=None, prepared_image=
                                            "link_preview_options": encode(links)}, []))
             continue
         card = entry.get("card")
-        if card and (entry.get("native") or not card["images"] or card["images"][0].get("role") == "portrait"):
+        if card and card.get("editorial_cover"):
+            photos = load(card)
+        elif card and (entry.get("native") or not card["images"] or card["images"][0].get("role") == "portrait"):
             photos = []
         elif card:
             photos = load(card)
@@ -1203,17 +1249,25 @@ def thaw_packets(packed, chat="", thread=None):
 
 def queue_status(journal, config, now):
     last, count, pending = journal.clock()
-    day = release_slot(now, config)
+    day = first_queue_slot(now, config)
     while journal.slot_claimed(day.isoformat()):
         day += dt.timedelta(days=config["interval_days"])
     due = last_due_slot(now, config)
     slot = due.date().isoformat()
     overdue = None
     if now - due >= PUBLISH_ALERT and due.date() >= dt.date.fromisoformat(config["cycle_start"]):
-        if pending or not journal.slot_claimed(slot):
+        if not journal.confirmed(slot):
             overdue = {"slot": slot, "scheduled": due.isoformat(), "pending_issue": pending,
                        "ready": bool(journal.conn.execute("SELECT 1 FROM ready_issues WHERE slot=?", (slot,)).fetchone())}
+    delivery = journal.conn.execute("""
+        SELECT id,scheduled_for,sent,telegram_id FROM issues
+        WHERE status='sent' AND telegram_id>0 ORDER BY sent DESC LIMIT 1
+    """).fetchone()
     return {"last_success": last, "published": count, "pending": pending, "collected_on": journal.setting("collected_on"),
+            "last_delivery": dict(zip(("issue", "slot", "sent", "message_id"), delivery)) if delivery else None,
+            "selection": json.loads(journal.setting("selection-report") or "null"),
+            "reserve": journal.editorial_reserve.report(now), "queue_target": QUEUE_DEPTH,
+            "profile": config.get("selection_profile", "balanced"),
             "next_slot": dt.datetime.combine(day, release_time(config), MOSCOW).isoformat(),
             "overdue": overdue,
             "ready": [{"slot": slot, "prepared": prepared, "materials": count, "bytes": size}
@@ -1222,6 +1276,37 @@ def queue_status(journal, config, now):
                         WHERE slot>=? AND NOT EXISTS(SELECT 1 FROM issues WHERE scheduled_for=slot)
                         ORDER BY slot
                       """, (day.isoformat(),))]}
+
+
+def status_summary(report):
+    selection = report["selection"] or {}
+    reserve = report["reserve"]
+    delivery = report["last_delivery"] or {}
+    lines = ["## Журнал Art Radar", "", "| Показатель | Значение |", "| --- | --- |",
+             f"| Профиль отбора | {dict(strict='Строгий', balanced='Сбалансированный', open='Свободный')[report['profile']]} |",
+             f"| Готовые выпуски | {len(report['ready'])} / {report['queue_target']} |",
+             f"| Проверенные материалы в резерве | {sum(reserve['verified'].values())} |",
+             f"| Материалы в резерве без полной проверки | {sum(reserve['pending'].values())} |",
+             f"| Следующий слот очереди | {report['next_slot']} |",
+             f"| Последний Telegram message_id | {delivery.get('message_id', '—')} |",
+             f"| Время подтверждения | {delivery.get('sent', '—')} |"]
+    if report["overdue"]:
+        lines.append(f"| Просроченный слот | {report['overdue']['slot']} |")
+    if selection:
+        lines += [f"| Последний отбор | {selection['slot']} · {selection['evaluated_at']} |",
+                  f"| Найдено | {selection['found']} |", f"| Принято | {selection['accepted']} |",
+                  f"| Отклонено | {selection['rejected']} |", "", "### Причины отклонения", ""]
+        lines.extend(f"- {reason} — {count}" for reason, count in Counter(selection["reasons"]).most_common())
+        if selection.get("visual_fallbacks"):
+            lines += ["", "### Замены иллюстраций типографикой", ""]
+            lines.extend(f"- {reason} — {count}" for reason, count in selection["visual_fallbacks"].items())
+        lines += ["", "### Распределение редакционных оценок", ""]
+        lines.extend(f"- {low}–{min(100, int(low) + 9)} — {count}"
+                     for low, count in sorted(selection["editorial_score_histogram"].items(), key=lambda pair: int(pair[0])))
+    if report["ready"]:
+        lines += ["", "### Очередь", ""]
+        lines.extend(f"- {row['slot']} · {row['materials']} материалов" for row in report["ready"])
+    return "\n".join(lines) + "\n"
 
 
 def prepare_queue(journal, config, archive, persist):
@@ -1238,7 +1323,7 @@ def prepare_queue(journal, config, archive, persist):
     if retired:
         print(f"Резерв: закрыто просроченных слотов до {cutoff}: {retired}.", flush=True)
         persist()
-    start = release_slot(now, config)
+    start = first_queue_slot(now, config)
     interval = dt.timedelta(days=config["interval_days"])
     slots = []
     day = start
@@ -1282,15 +1367,26 @@ def prepare_queue(journal, config, archive, persist):
         picked, result = prepare(*args, theme, offset, **checks)
         if not picked and theme:
             picked, result = prepare(*args, None, offset, **checks)
+        decisions = {row["url"]: row for row in result["items"]}
+        reasons = Counter(row["decision"] for row in decisions.values() if row["decision"] != "Выбран в выпуск")
+        visual_reasons = Counter(row.get("visual_review", {}).get("fallback_reason") for row in decisions.values())
+        visual_reasons.pop(None, None)
+        scores = Counter(str(int(row["score"]) // 10 * 10) for row in decisions.values()
+                         if isinstance(row.get("score"), (int, float)))
+        with journal.conn:
+            journal.put("selection-report", encode({
+                "slot": slot, "evaluated_at": now_moscow().isoformat(), "found": len(decisions),
+                "accepted": len(picked), "rejected": len(decisions) - len(picked),
+                "reasons": reasons, "visual_fallbacks": visual_reasons, "editorial_score_histogram": scores,
+            }))
         if not picked:
-            reasons = Counter(row["decision"] for row in result["items"])
             print(encode({"slot": slot, "status": "no-ready-issue", "decisions": reasons}))
             if copies:
                 print(encode({"article_rejections": [dict(url=url, reason=record["reason"], checks=record.get("checks"),
                                                          provider_error=record.get("provider_error"))
                                                      for url, record in copies.results.items() if record.get("reason")]}))
             persist()
-            break
+            continue
         if config.get("visual_selection") and not verified_visual_issue(result["visual"]):
             raise ValueError("Подготовленный выпуск не прошёл проверку визуальных материалов.")
         entries = visual_issue.make_plan(result["visual"], variant)
@@ -1370,6 +1466,8 @@ def publish_queue(journal, config, persist):
         persist()
         pending = None
     if not pending and journal.slot_claimed(slot):
+        if now - scheduled >= PUBLISH_ALERT and not journal.confirmed(slot):
+            notify_delay(journal, slot, "Нет полного подтверждения Telegram для этого слота.", persist)
         return
     ready = journal.conn.execute("SELECT packets,items FROM ready_issues WHERE slot=?", (slot,)).fetchone()
     late = now - scheduled >= PUBLISH_ALERT
@@ -1379,7 +1477,7 @@ def publish_queue(journal, config, persist):
         else:
             print(f"На {slot} пока нет готового выпуска.", flush=True)
         return
-    if not issue_is_current(json.loads(ready[1]), now, config):
+    if not pending and not issue_is_current(json.loads(ready[1]), now, config):
         notify_delay(journal, slot, "Материалы утратили актуальность. Выпуск удержан.", persist)
         if not pending:
             with journal.conn:
@@ -1454,7 +1552,8 @@ def main():
     commands.add_parser("prepare-queue", help="Собрать материалы и сохранить готовые выпуски")
     commands.add_parser("publish-queue", help="Отправить готовый выпуск в своём окне")
     commands.add_parser("prepare-group", help="Проверить права бота и подготовить хранилище группы без отправки")
-    commands.add_parser("status", help="Последняя отправка и выпуск в ожидании")
+    status = commands.add_parser("status", help="Последняя отправка и выпуск в ожидании")
+    status.add_argument("--summary", action="store_true", help="Показать таблицу в GitHub Actions")
     commands.add_parser("check-platforms", help="Проверить ключи публичных API без поиска и публикации")
     test_send = commands.add_parser("test-send", help="Отправить один выпуск в подтверждённый личный Telegram-чат")
     test_send.add_argument("--audit", type=Path, required=True)
@@ -1504,6 +1603,26 @@ def main():
     if args.command == "reconcile" and args.sent is not None and args.sent <= 0:
         parser.error("--sent требует положительного номера сообщения")
     config = artist_radar.configure(sources.read(sources.ROOT / "sources.json"))
+    profile = os.getenv("ART_RADAR_SELECTION_PROFILE") or "balanced"
+    profiles = config["selection_profiles"]
+    if profile not in profiles:
+        raise ValueError("Допустимые профили отбора: strict, balanced, open")
+    config["selection"].update(profiles[profile])
+    config["selection_profile"] = profile
+    override = os.getenv("ART_RADAR_SELECTION")
+    if override:
+        strictness = json.loads(override)
+        if not isinstance(strictness, dict) or strictness.keys() - config["selection"].keys():
+            raise ValueError("Неизвестные настройки отбора")
+        config["selection"].update(strictness)
+    if rules := config.get("selection"):
+        floors = [rules[name + "_minimum"] for name in ("reserve", "extended", "main")]
+        if (any(type(value) is not int for value in rules.values())
+                or not 0 <= floors[0] <= floors[1] <= floors[2] <= 100
+                or not 1 <= rules["main_days"] <= config["news_days"]
+                or not 0 <= rules["unknown_duration_penalty"] <= 20
+                or not 2 <= rules["short_items"] <= config["min_items"]):
+            raise ValueError("Некорректные пороги отбора")
     if args.command == "preview" and args.automatic_issues:
         presentation = config.get("presentation", {})
         config = {**config, "article_edits": {}, "presentation": {**presentation, "cards": {},
@@ -1533,7 +1652,11 @@ def main():
         elif args.command == "prepare-group":
             prepare_group(persist)
         elif args.command == "status":
-            print(encode(queue_status(journal, config, now_moscow())))
+            report = queue_status(journal, config, now_moscow())
+            print(encode(report))
+            if args.summary and (summary := os.getenv("GITHUB_STEP_SUMMARY")):
+                with open(summary, "a", encoding="utf-8") as page:
+                    page.write(status_summary(report))
         elif args.command == "reconcile":
             key = f"issue:{args.issue}"
             if journal.deliveries.plan(key) is not None:

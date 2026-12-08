@@ -57,7 +57,9 @@ class EditorialTest(unittest.TestCase):
         self.assertLessEqual(editorial.length(issue["html"]), editorial.PHOTO_CAPTION_LIMIT)
         self.assertEqual(len(issue["cover"]["tiles"]), 4)
         self.assertNotIn("url", issue["cover"])
-        self.assertFalse(journal.prepare(ARCHIVE, CONFIG, [], NOW, None, 1, verify=False)[0])
+        legacy = {key: value for key, value in CONFIG.items() if key != "selection"}
+        self.assertFalse(journal.prepare(ARCHIVE, legacy, [], NOW, None, 1, verify=False)[0])
+        self.assertTrue(journal.prepare(ARCHIVE, CONFIG, [], NOW, None, 1, verify=False)[0])
 
     def test_presentation_leads_with_qualified_artist_and_ignores_truncated_excerpt(self):
         from dataclasses import replace
@@ -612,16 +614,16 @@ class JournalTest(unittest.TestCase):
             state.conn.execute("INSERT INTO ready_issues VALUES (?,?,?,?)",
                                (slot.isoformat(), (NOW - dt.timedelta(days=1)).isoformat(), items, packed))
 
-    def test_preparation_creates_two_durable_nonduplicated_issues(self):
+    def test_preparation_creates_five_durable_nonduplicated_issues(self):
         prepared = NOW - dt.timedelta(days=1)
-        reports = [{"visual": {"cards": []}, "items": []}] * 2
-        first, second = [SimpleNamespace(item=row, key=row["url"], score=88, metrics={}) for row in fresh()[:2]]
-        third, fourth = [SimpleNamespace(item=row, key=row["url"], score=88, metrics={}) for row in fresh()[2:]]
+        cards = [SimpleNamespace(item={**fresh()[0], "url": f"https://example.com/{i}"},
+                                 key=f"https://example.com/{i}", score=88, metrics={}) for i in range(10)]
         seen = []
 
         def select(pool, config, history, at, *args, **kwargs):
             seen.append((at.date(), {item["url"] for item in history}))
-            return ([first, second] if len(seen) == 1 else [third, fourth]), reports[len(seen) - 1]
+            start = 2 * (len(seen) - 1)
+            return cards[start:start + 2], {"visual": {"cards": []}, "items": []}
 
         with (self.store() as conn, patch.dict(os.environ, {}, clear=True),
               patch.object(journal, "now_moscow", return_value=prepared),
@@ -634,9 +636,14 @@ class JournalTest(unittest.TestCase):
             send.assert_not_called()
         with self.store() as conn:
             ready = journal.queue_status(journal.Journal(conn), self.config, prepared)["ready"]
-            self.assertEqual([r["slot"] for r in ready], ["2026-11-18", "2026-11-21"])
-            self.assertEqual([r["materials"] for r in ready], [2, 2])
-        self.assertEqual(seen[1][1], {first.key, second.key})
+            self.assertEqual([r["slot"] for r in ready],
+                             ["2026-11-18", "2026-11-21", "2026-11-24", "2026-11-27", "2026-11-30"])
+            self.assertEqual([r["materials"] for r in ready], [2] * 5)
+        self.assertEqual(seen[4][1], {card.key for card in cards[:8]})
+
+    def test_prepare_keeps_due_slot_after_midnight(self):
+        today = dt.datetime.combine(NOW.date() + dt.timedelta(days=1), dt.time(4), journal.MOSCOW)
+        self.assertEqual(journal.first_queue_slot(today, self.config), NOW.date())
 
     def test_late_release_uses_persisted_packets_and_never_sends_twice(self):
         with self.store() as conn:

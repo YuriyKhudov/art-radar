@@ -5,6 +5,19 @@
   "news_days": 7,
   "russian_share": 0.7,
   "minimum_score": 68,
+  "selection": {
+    "main_minimum": 76,
+    "extended_minimum": 70,
+    "reserve_minimum": 64,
+    "main_days": 7,
+    "unknown_duration_penalty": 4,
+    "short_items": 2
+  },
+  "selection_profiles": {
+    "strict": {"main_minimum": 84, "extended_minimum": 79, "reserve_minimum": 74, "main_days": 3, "short_items": 2},
+    "balanced": {},
+    "open": {"main_minimum": 71, "extended_minimum": 64, "reserve_minimum": 58, "main_days": 7, "short_items": 2}
+  },
   "extra_score": 76,
   "archive_score": 90,
   "require_video_duration": true,

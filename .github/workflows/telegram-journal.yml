@@ -6,8 +6,13 @@ on:
       mode:
         description: Предпросмотр, диагностика API, личный тест или сверка с Telegram
         type: choice
-        options: [preview, automatic_preview, check_editor, check_platforms, private_test, check_queue, prepare_queue, publish_ready, prepare_group, confirmed, absent]
+        options: [preview, automatic_preview, check_editor, check_platforms, private_test, check_queue, prepare_queue, publish_ready, recover, status, prepare_group, confirmed, absent]
         default: preview
+      profile:
+        description: Профиль диагностики или ручной подготовки
+        type: choice
+        options: [configured, strict, balanced, open]
+        default: configured
       issue:
         description: Номер выпуска для сверки
         type: string
@@ -46,7 +51,8 @@ on:
   schedule:
     - cron: "17 2,15,18 * * *"
     - cron: "0 8 * * *"
-    - cron: "15,43 8-13 * * *"
+    - cron: "7,23,43 8 * * *"
+    - cron: "15,43 9-13 * * *"
     - cron: "37 6,7,14-23 * * *"
 
 permissions:
@@ -334,9 +340,12 @@ jobs:
     if: >-
       (github.event_name == 'schedule' && vars.ART_RADAR_JOURNAL_SCHEDULED == '1') ||
       (github.event_name == 'workflow_dispatch' && github.ref_name == github.event.repository.default_branch &&
-        (inputs.mode == 'prepare_queue' || inputs.mode == 'publish_ready' || inputs.mode == 'prepare_group' || inputs.mode == 'confirmed' || inputs.mode == 'absent'))
+        (inputs.mode == 'prepare_queue' || inputs.mode == 'publish_ready' || inputs.mode == 'recover' || inputs.mode == 'status' || inputs.mode == 'prepare_group' || inputs.mode == 'confirmed' || inputs.mode == 'absent'))
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
+    env:
+      ART_RADAR_SELECTION: ${{ vars.ART_RADAR_SELECTION }}
+      ART_RADAR_SELECTION_PROFILE: ${{ inputs.profile != 'configured' && inputs.profile || vars.ART_RADAR_SELECTION_PROFILE }}
     permissions:
       contents: write
     concurrency:
@@ -372,7 +381,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Отправить готовый выпуск или проверить права бота
-        if: github.event_name == 'schedule' || inputs.mode == 'publish_ready' || inputs.mode == 'prepare_group'
+        if: github.event_name == 'schedule' || inputs.mode == 'publish_ready' || inputs.mode == 'prepare_group' || inputs.mode == 'recover'
         env:
           MODE: ${{ inputs.mode }}
           ART_RADAR_JOURNAL_PUBLISH: ${{ vars.ART_RADAR_JOURNAL_PUBLISH }}
@@ -389,10 +398,10 @@ jobs:
           if [[ "$MODE" == prepare_group ]]; then command=prepare-group; fi
           python -m radar.telegram_journal --db journal-state/journal.sqlite3 --git-state "$command"
       - name: Установить средства подготовки журнала
-        if: "!cancelled() && (github.event.schedule == '17 2,15,18 * * *' || inputs.mode == 'prepare_queue')"
+        if: "!cancelled() && (github.event.schedule == '17 2,15,18 * * *' || inputs.mode == 'prepare_queue' || inputs.mode == 'recover')"
         run: python -m pip install "Pillow==12.3.0" "trafilatura==2.3.1" "Protego==0.7.0"
       - name: Собрать и сохранить готовые выпуски
-        if: "!cancelled() && (github.event.schedule == '17 2,15,18 * * *' || inputs.mode == 'prepare_queue')"
+        if: "!cancelled() && (github.event.schedule == '17 2,15,18 * * *' || inputs.mode == 'prepare_queue' || inputs.mode == 'recover')"
         env:
           ART_RADAR_JOURNAL_TIME: ${{ vars.ART_RADAR_JOURNAL_TIME }}
           ART_RADAR_JOURNAL_FORMAT: ${{ vars.ART_RADAR_JOURNAL_FORMAT }}
@@ -401,6 +410,23 @@ jobs:
           JOURNAL_VK_ACCESS_TOKEN: ${{ secrets.JOURNAL_VK_ACCESS_TOKEN }}
           JOURNAL_YOUTUBE_API_KEY: ${{ secrets.JOURNAL_YOUTUBE_API_KEY }}
         run: python -m radar.telegram_journal --db journal-state/journal.sqlite3 --git-state prepare-queue
+      - name: Отправить выпуск сразу после восстановления очереди
+        if: "!cancelled() && (inputs.mode == 'recover' || github.event.schedule == '17 2,15,18 * * *')"
+        env:
+          MODE: ${{ inputs.mode }}
+          ART_RADAR_JOURNAL_PUBLISH: ${{ vars.ART_RADAR_JOURNAL_PUBLISH }}
+          ART_RADAR_JOURNAL_TIME: ${{ vars.ART_RADAR_JOURNAL_TIME }}
+          ART_RADAR_TEST_CHAT_ID: ${{ secrets.ART_RADAR_TEST_CHAT_ID }}
+          JOURNAL_TELEGRAM_TOKEN: ${{ secrets.JOURNAL_TELEGRAM_TOKEN }}
+          JOURNAL_TELEGRAM_CHAT: ${{ secrets.JOURNAL_TELEGRAM_CHAT }}
+          JOURNAL_TELEGRAM_TOPIC: ${{ secrets.JOURNAL_TELEGRAM_TOPIC }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TELEGRAM_THREAD_ID: ${{ secrets.TELEGRAM_THREAD_ID }}
+        run: |
+          command=publish-queue
+          if [[ "$MODE" == prepare_group ]]; then command=prepare-group; fi
+          python -m radar.telegram_journal --db journal-state/journal.sqlite3 --git-state "$command"
       - name: Записать результат сверки
         if: inputs.mode == 'confirmed' || inputs.mode == 'absent'
         env:
@@ -413,3 +439,9 @@ jobs:
           else
             python -m radar.telegram_journal --db journal-state/journal.sqlite3 --git-state reconcile "$ISSUE" --absent
           fi
+
+      - name: Панель состояния журнала
+        if: "!cancelled()"
+        env:
+          ART_RADAR_JOURNAL_TIME: ${{ vars.ART_RADAR_JOURNAL_TIME }}
+        run: python -m radar.telegram_journal --db journal-state/journal.sqlite3 status --summary
