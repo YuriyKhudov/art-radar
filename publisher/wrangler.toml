@@ -13,7 +13,3 @@ class_name = "Publisher"
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["Publisher"]
-
-[[r2_buckets]]
-binding = "PACKETS"
-bucket_name = "art-radar-publisher-packets"

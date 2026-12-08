@@ -32,11 +32,19 @@ class Publisher:
     def upload(self, slot, digest, expires, packets, serialize):
         manifest = {"digest": digest, "expires": round(expires.timestamp() * 1000), "packets": []}
         for index, (primary, fallback) in enumerate(packets):
-            manifest["packets"].append({"method": primary[0], "fallback": bool(fallback)})
+            variants = []
             for variant, packet in enumerate((primary, fallback)):
-                if packet:
-                    body, mime = serialize(packet[1], packet[2])
-                    self.request(f"/packet/{digest}/{index}/{variant}", "PUT", body, mime)
+                if not packet:
+                    continue
+                body, mime = serialize(packet[1], packet[2])
+                if not 0 < len(body) <= 25_000_000:
+                    raise ValueError("Пакет Telegram превышает допустимый размер")
+                chunk_size = 2_000_000
+                for part, offset in enumerate(range(0, len(body), chunk_size)):
+                    chunk = body[offset:offset + chunk_size]
+                    self.request(f"/packet/{slot}/{digest}/{index}/{variant}/{part}", "PUT", chunk, mime)
+                variants.append({"length": len(body), "chunks": part + 1, "mime": mime})
+            manifest["packets"].append({"method": primary[0], "variants": variants})
         self.request(f"/issue/{slot}", "PUT", json.dumps(manifest).encode())
 
     def states(self):

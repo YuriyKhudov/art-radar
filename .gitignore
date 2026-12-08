@@ -25,3 +25,4 @@ __pycache__/
 !publisher/
 !publisher/*.mjs
 !publisher/wrangler.toml
+!publisher/wrangler.test.toml

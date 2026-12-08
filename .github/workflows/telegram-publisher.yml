@@ -4,15 +4,13 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: Проверка доступа или развёртывание Cloudflare
+        description: Проверить доступ, развернуть тестовый или рабочий издатель, вызвать тестовую проверку
         type: choice
-        options: [check, deploy]
+        options: [check, deploy_test, deploy, test_tick]
         default: check
 
 permissions:
   contents: read
-
-concurrency: art-radar-cloudflare-deploy
 
 jobs:
   publisher:
@@ -20,51 +18,89 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
-      CLOUDFLARE_TOKEN: ${{ secrets.ART_RADAR_CLOUDFLARE_PUBLISHER_TOKEN || secrets.ART_RADAR_CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_API_TOKEN: ${{ secrets.ART_RADAR_CLOUDFLARE_PUBLISHER_TOKEN }}
       CLOUDFLARE_ACCOUNT_ID: ${{ secrets.ART_RADAR_CLOUDFLARE_ACCOUNT_ID }}
     steps:
-      - name: Проверить доступ к Workers и R2
+      - name: Проверить доступ к Workers
+        if: inputs.mode != 'test_tick'
         run: |
           python - <<'PY'
-          import os, sys, urllib.error, urllib.request
-          token = os.environ["CLOUDFLARE_TOKEN"]
+          import json, os, sys, urllib.error, urllib.request
+          token = os.environ["CLOUDFLARE_API_TOKEN"]
           account = os.environ["CLOUDFLARE_ACCOUNT_ID"]
           if not token or not account:
-              sys.exit("Нет доступа к аккаунту Cloudflare")
+              sys.exit("Не найден ART_RADAR_CLOUDFLARE_PUBLISHER_TOKEN или ID аккаунта в секретах репозитория")
           failed = False
-          for path in ("workers/scripts", "workers/subdomain", "r2/buckets"):
+          for path in ("workers/scripts", "workers/subdomain"):
               url = f"https://api.cloudflare.com/client/v4/accounts/{account}/{path}"
               try:
                   request = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"})
                   with urllib.request.urlopen(request, timeout=20) as reply:
+                      data = json.load(reply)
                       print(f"{path}: HTTP {reply.status}")
+                      if path == "workers/subdomain":
+                          subdomain = (data.get("result") or {}).get("subdomain")
+                          if subdomain:
+                              print(f"workers.dev: {subdomain}.workers.dev")
+                          else:
+                              print("Домен workers.dev ещё не зарегистрирован")
+                              failed = True
               except urllib.error.HTTPError as error:
                   print(f"{path}: HTTP {error.code}")
                   failed = True
           sys.exit(int(failed))
           PY
       - uses: actions/checkout@v4
-        if: inputs.mode == 'deploy'
+        if: inputs.mode == 'deploy' || inputs.mode == 'deploy_test'
         with:
           persist-credentials: false
       - uses: actions/setup-node@v4
-        if: inputs.mode == 'deploy'
+        if: inputs.mode == 'deploy' || inputs.mode == 'deploy_test'
         with:
           node-version: "22"
-      - name: Развернуть издателя
-        if: inputs.mode == 'deploy'
-        working-directory: publisher
+      - name: Развернуть издателя на Workers и SQLite Durable Objects
+        if: inputs.mode == 'deploy' || inputs.mode == 'deploy_test'
         env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.ART_RADAR_CLOUDFLARE_PUBLISHER_TOKEN }}
-          PUBLISHER_KEY: ${{ secrets.ART_RADAR_PUBLISHER_KEY }}
+          MODE: ${{ inputs.mode }}
+          PUBLISHER_KEY: ${{ inputs.mode == 'deploy_test' && secrets.ART_RADAR_TEST_PUBLISHER_KEY || secrets.ART_RADAR_PUBLISHER_KEY }}
           TELEGRAM_TOKEN: ${{ secrets.JOURNAL_TELEGRAM_TOKEN || secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_ALERT_CHAT: ${{ secrets.ART_RADAR_TEST_CHAT_ID }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          JOURNAL_TELEGRAM_CHAT: ${{ secrets.JOURNAL_TELEGRAM_CHAT }}
+          ART_RADAR_TEST_CHAT_ID: ${{ secrets.ART_RADAR_TEST_CHAT_ID }}
         run: |
-          test -n "$CLOUDFLARE_API_TOKEN"
+          set -eu
           test -n "$PUBLISHER_KEY"
           test -n "$TELEGRAM_TOKEN"
-          test -n "$TELEGRAM_ALERT_CHAT"
-          npx --yes wrangler@4 r2 bucket info art-radar-publisher-packets >/dev/null
-          npx --yes wrangler@4 deploy
-          python -c 'import json,os; print(json.dumps({k:os.environ[k] for k in ("PUBLISHER_KEY","TELEGRAM_TOKEN","TELEGRAM_ALERT_CHAT")}))' |
-            npx --yes wrangler@4 secret bulk
+          python -c 'from radar.telegram_journal import confirmed_test_chat; confirmed_test_chat(); print("Telegram подтвердил личный тестовый чат")'
+          config=publisher/wrangler.toml
+          if [[ "$MODE" == deploy_test ]]; then
+            config=publisher/wrangler.test.toml
+            export TELEGRAM_TOKEN="$TELEGRAM_BOT_TOKEN"
+          fi
+          node --test publisher/worker.test.mjs
+          npx --yes wrangler@4 deploy --config "$config"
+          python - <<'PY' | npx --yes wrangler@4 secret bulk --config "$config"
+          import json, os
+          print(json.dumps({"PUBLISHER_KEY": os.environ["PUBLISHER_KEY"],
+                            "TELEGRAM_TOKEN": os.environ["TELEGRAM_TOKEN"],
+                            "TELEGRAM_ALERT_CHAT": os.environ["ART_RADAR_TEST_CHAT_ID"]}))
+          PY
+      - name: Вызвать проверку исключительно тестового издателя
+        if: inputs.mode == 'test_tick'
+        env:
+          URL: ${{ vars.ART_RADAR_TEST_PUBLISHER_URL }}
+          KEY: ${{ secrets.ART_RADAR_TEST_PUBLISHER_KEY }}
+        run: |
+          python - <<'PY'
+          import json, os, urllib.request
+          from urllib.parse import urlsplit
+          url = urlsplit(os.environ["URL"])
+          if url.scheme != "https" or not url.hostname or not url.hostname.startswith("art-radar-publisher-test.") or not url.hostname.endswith(".workers.dev"):
+              raise SystemExit("Для проверки нужен URL отдельного тестового Worker")
+          req = urllib.request.Request(f"https://{url.hostname}/tick", data=b"", method="POST",
+                                       headers={"Authorization": f"Bearer {os.environ['KEY']}"})
+          with urllib.request.urlopen(req, timeout=60) as reply:
+              issue = json.load(reply)
+              print(json.dumps({key: issue.get(key) for key in ("slot", "status", "receipts", "origin")}))
+          PY
