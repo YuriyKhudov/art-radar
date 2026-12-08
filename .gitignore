@@ -21,3 +21,7 @@
 !site_assets/
 !site_assets/*.png
 __pycache__/
+!docs/journal-delivery.md
+!publisher/
+!publisher/*.mjs
+!publisher/wrangler.toml

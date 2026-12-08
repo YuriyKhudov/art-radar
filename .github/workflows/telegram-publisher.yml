@@ -1,0 +1,70 @@
+name: Резервный издатель Art Radar
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Проверка доступа или развёртывание Cloudflare
+        type: choice
+        options: [check, deploy]
+        default: check
+
+permissions:
+  contents: read
+
+concurrency: art-radar-cloudflare-deploy
+
+jobs:
+  publisher:
+    if: github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      CLOUDFLARE_TOKEN: ${{ secrets.ART_RADAR_CLOUDFLARE_PUBLISHER_TOKEN || secrets.ART_RADAR_CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.ART_RADAR_CLOUDFLARE_ACCOUNT_ID }}
+    steps:
+      - name: Проверить доступ к Workers и R2
+        run: |
+          python - <<'PY'
+          import os, sys, urllib.error, urllib.request
+          token = os.environ["CLOUDFLARE_TOKEN"]
+          account = os.environ["CLOUDFLARE_ACCOUNT_ID"]
+          if not token or not account:
+              sys.exit("Нет доступа к аккаунту Cloudflare")
+          failed = False
+          for path in ("workers/scripts", "workers/subdomain", "r2/buckets"):
+              url = f"https://api.cloudflare.com/client/v4/accounts/{account}/{path}"
+              try:
+                  request = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"})
+                  with urllib.request.urlopen(request, timeout=20) as reply:
+                      print(f"{path}: HTTP {reply.status}")
+              except urllib.error.HTTPError as error:
+                  print(f"{path}: HTTP {error.code}")
+                  failed = True
+          sys.exit(int(failed))
+          PY
+      - uses: actions/checkout@v4
+        if: inputs.mode == 'deploy'
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        if: inputs.mode == 'deploy'
+        with:
+          node-version: "22"
+      - name: Развернуть издателя
+        if: inputs.mode == 'deploy'
+        working-directory: publisher
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.ART_RADAR_CLOUDFLARE_PUBLISHER_TOKEN }}
+          PUBLISHER_KEY: ${{ secrets.ART_RADAR_PUBLISHER_KEY }}
+          TELEGRAM_TOKEN: ${{ secrets.JOURNAL_TELEGRAM_TOKEN || secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_ALERT_CHAT: ${{ secrets.ART_RADAR_TEST_CHAT_ID }}
+        run: |
+          test -n "$CLOUDFLARE_API_TOKEN"
+          test -n "$PUBLISHER_KEY"
+          test -n "$TELEGRAM_TOKEN"
+          test -n "$TELEGRAM_ALERT_CHAT"
+          npx --yes wrangler@4 r2 bucket info art-radar-publisher-packets >/dev/null
+          npx --yes wrangler@4 deploy
+          python -c 'import json,os; print(json.dumps({k:os.environ[k] for k in ("PUBLISHER_KEY","TELEGRAM_TOKEN","TELEGRAM_ALERT_CHAT")}))' |
+            npx --yes wrangler@4 secret bulk

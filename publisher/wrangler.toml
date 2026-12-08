@@ -1,0 +1,19 @@
+name = "art-radar-publisher"
+main = "worker.mjs"
+compatibility_date = "2026-11-20"
+workers_dev = true
+
+[triggers]
+crons = ["*/10 * * * *"]
+
+[[durable_objects.bindings]]
+name = "PUBLISHER"
+class_name = "Publisher"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Publisher"]
+
+[[r2_buckets]]
+binding = "PACKETS"
+bucket_name = "art-radar-publisher-packets"

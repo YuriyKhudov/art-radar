@@ -55,7 +55,7 @@ def packet_digest(slot, packed, chat, thread):
 
 def expiry(items, due, config):
     tz = due.tzinfo
-    expiry_day = due.date() + dt.timedelta(days=config["interval_days"])
+    expiry_day = due.date() + dt.timedelta(days=config["interval_days"] + 1)
     for row in items:
         item = row["item"]
         for key in ("event_end", "deadline", "reserve_expires"):

@@ -344,6 +344,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
+      ART_RADAR_PUBLISHER_URL: ${{ vars.ART_RADAR_PUBLISHER_URL }}
+      ART_RADAR_PUBLISHER_KEY: ${{ secrets.ART_RADAR_PUBLISHER_KEY }}
       ART_RADAR_SELECTION: ${{ vars.ART_RADAR_SELECTION }}
       ART_RADAR_SELECTION_PROFILE: ${{ inputs.profile != 'configured' && inputs.profile || vars.ART_RADAR_SELECTION_PROFILE }}
     permissions:
@@ -405,6 +407,12 @@ jobs:
         env:
           ART_RADAR_JOURNAL_TIME: ${{ vars.ART_RADAR_JOURNAL_TIME }}
           ART_RADAR_JOURNAL_FORMAT: ${{ vars.ART_RADAR_JOURNAL_FORMAT }}
+          JOURNAL_TELEGRAM_TOKEN: ${{ secrets.JOURNAL_TELEGRAM_TOKEN }}
+          JOURNAL_TELEGRAM_CHAT: ${{ secrets.JOURNAL_TELEGRAM_CHAT }}
+          JOURNAL_TELEGRAM_TOPIC: ${{ secrets.JOURNAL_TELEGRAM_TOPIC }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TELEGRAM_THREAD_ID: ${{ secrets.TELEGRAM_THREAD_ID }}
           ART_RADAR_CLOUDFLARE_API_TOKEN: ${{ secrets.ART_RADAR_CLOUDFLARE_API_TOKEN }}
           ART_RADAR_CLOUDFLARE_ACCOUNT_ID: ${{ secrets.ART_RADAR_CLOUDFLARE_ACCOUNT_ID }}
           JOURNAL_VK_ACCESS_TOKEN: ${{ secrets.JOURNAL_VK_ACCESS_TOKEN }}

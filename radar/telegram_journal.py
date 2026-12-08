@@ -1307,6 +1307,9 @@ def status_summary(report):
         if selection.get("visual_fallbacks"):
             lines += ["", "### Замены иллюстраций типографикой", ""]
             lines.extend(f"- {reason} — {count}" for reason, count in selection["visual_fallbacks"].items())
+        if selection.get("ai_verdicts"):
+            lines += ["", "### Результаты проверки ИИ и фактов", ""]
+            lines.extend(f"- {name} — {count}" for name, count in selection["ai_verdicts"].items())
         lines += ["", "### Распределение редакционных оценок", ""]
         lines.extend(f"- {low}–{min(100, int(low) + 9)} — {count}"
                      for low, count in sorted(selection["editorial_score_histogram"].items(), key=lambda pair: int(pair[0])))
@@ -1335,7 +1338,10 @@ def prepare_queue(journal, config, archive, persist):
     interval = dt.timedelta(days=config["interval_days"])
     slots = []
     day = start
-    while len(slots) < QUEUE_DEPTH:
+    next_regular = release_slot(now, config, after_today=now >= dt.datetime.combine(
+        now.date(), release_time(config), MOSCOW))
+    target = QUEUE_DEPTH + int(start < next_regular and not journal.slot_claimed(start.isoformat()))
+    while len(slots) < target:
         if not journal.slot_claimed(day.isoformat()):
             slots.append(day)
         day += interval
@@ -1379,13 +1385,25 @@ def prepare_queue(journal, config, archive, persist):
         reasons = Counter(row["decision"] for row in decisions.values() if row["decision"] != "Выбран в выпуск")
         visual_reasons = Counter(row.get("visual_review", {}).get("fallback_reason") for row in decisions.values())
         visual_reasons.pop(None, None)
+        ai_results = Counter()
+        if copies:
+            for url, record in copies.results.items():
+                if url not in decisions:
+                    continue
+                if record.get("verification") == journal_articles.CLOUDFLARE_MODEL:
+                    ai_results["Проверка ИИ пройдена"] += 1
+                elif record.get("provider_error"):
+                    ai_results["Проверка ИИ недоступна"] += 1
+                elif record.get("checks"):
+                    ai_results["Проверка ИИ или проверка фактов выявила замечания"] += 1
         scores = Counter(str(int(row["score"]) // 10 * 10) for row in decisions.values()
                          if isinstance(row.get("score"), (int, float)))
         with journal.conn:
             journal.put("selection-report", encode({
                 "slot": slot, "evaluated_at": now_moscow().isoformat(), "found": len(decisions),
                 "accepted": len(picked), "rejected": len(decisions) - len(picked),
-                "reasons": reasons, "visual_fallbacks": visual_reasons, "editorial_score_histogram": scores,
+                "reasons": reasons, "visual_fallbacks": visual_reasons, "ai_verdicts": ai_results,
+                "editorial_score_histogram": scores,
             }))
         if not picked:
             print(encode({"slot": slot, "status": "no-ready-issue", "decisions": reasons}))
